@@ -7,6 +7,8 @@ Replaces: scripts/models.py + scripts/prompts.py
 """
 import time
 import re
+import sys
+import struct
 import json
 import traceback
 from pathlib import Path
@@ -134,8 +136,152 @@ def get_chat_format(metadata, model_name=""):
     return CHAT_FORMAT_MAP.get(architecture, None)
 
 
+# Multi-part GGUF naming: name-00001-of-00002.gguf (llama.cpp gguf-split convention).
+_GGUF_SPLIT_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$",
+    re.IGNORECASE,
+)
+
+
+def parse_gguf_split_name(filename: str):
+    """Return (idx, total, stem) for a split GGUF name, or None if not split."""
+    m = _GGUF_SPLIT_RE.match(Path(filename).name)
+    if not m:
+        return None
+    return int(m.group("idx")), int(m.group("total")), m.group("stem")
+
+
+def is_gguf_continuation_shard(filename: str) -> bool:
+    """True for -00002-of-N … (not the first shard). Hidden from model picker."""
+    parsed = parse_gguf_split_name(filename)
+    return parsed is not None and parsed[0] > 1
+
+
+def list_gguf_shard_paths(first_path) -> list:
+    """Paths for every shard in the set, ordered 00001…N. Non-split → [first]."""
+    first_path = Path(first_path)
+    parsed = parse_gguf_split_name(first_path.name)
+    if parsed is None:
+        return [first_path]
+    idx, total, stem = parsed
+    # Always expand from the canonical first shard name pattern.
+    parent = first_path.parent
+    paths = []
+    for i in range(1, total + 1):
+        paths.append(parent / f"{stem}-{i:05d}-of-{total:05d}.gguf")
+    return paths
+
+
+def validate_gguf_shards(model_path) -> tuple:
+    """Ensure all split parts exist next to the first shard.
+
+    Returns (ok, message). On success message notes the shard count / total size.
+    """
+    model_path = Path(model_path)
+    shards = list_gguf_shard_paths(model_path)
+    if len(shards) == 1:
+        return True, ""
+    missing = [p for p in shards if not p.is_file()]
+    if missing:
+        names = ", ".join(p.name for p in missing)
+        return (
+            False,
+            f"Incomplete multi-part GGUF: missing {len(missing)}/{len(shards)} "
+            f"shard(s) beside {model_path.name}: {names}. "
+            f"Download every -NNNNN-of-NNNNN.gguf into the same folder, "
+            f"then select the 00001-of-… file only.",
+        )
+    # Prefer loading via the 00001 path (llama.cpp discovers the rest).
+    parsed = parse_gguf_split_name(model_path.name)
+    if parsed and parsed[0] != 1:
+        return (
+            False,
+            f"Select the first shard (…-00001-of-{parsed[1]:05d}.gguf), not "
+            f"part {parsed[0]:05d}. llama.cpp loads the rest automatically.",
+        )
+    total_mb = 0.0
+    for p in shards:
+        sz = p.stat().st_size / (1024 * 1024)
+        total_mb += sz
+        print(f"[SHARDS]   {p.name}  {sz:.0f} MB")
+    print(f"[SHARDS] {len(shards)}-part GGUF OK — total {total_mb:.0f} MB")
+    return True, f"{len(shards)} shards, {total_mb:.0f} MB"
+
+
+# ggml type id -> (elements per block, bytes per block)
+_GGML_TYPE_BLOCKS = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
+    8: (32, 34), 10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176),
+    14: (256, 210), 20: (32, 18), 23: (256, 136), 24: (1, 1), 25: (1, 2),
+    26: (1, 4), 27: (1, 8), 28: (1, 8), 30: (1, 2),
+}
+
+
+def check_gguf_bounds(first_path) -> str:
+    """Report a shard whose tensor data runs past the end of the file.
+
+    Returns "" when every shard is long enough, or when the header cannot be
+    parsed here (llama.cpp then gives its own verdict)."""
+    for path in list_gguf_shard_paths(first_path):
+        try:
+            size = path.stat().st_size
+            with open(path, "rb") as f:
+                def num(fmt):
+                    return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+                def text():
+                    return f.read(num("<Q")).decode("utf-8", errors="replace")
+
+                if f.read(4) != b"GGUF" or num("<I") < 2:
+                    continue
+                n_tensors, n_kv = num("<Q"), num("<Q")
+                alignment = 32
+                for _ in range(n_kv):
+                    key, val_type = text(), num("<I")
+                    if key == "general.alignment" and val_type == 4:
+                        alignment = num("<I")
+                    else:
+                        _skip_gguf_kv_value(f, val_type)
+                tensors = []
+                for _ in range(n_tensors):
+                    name = text()
+                    dims = [num("<Q") for _ in range(num("<I"))]
+                    ttype, offset = num("<I"), num("<Q")
+                    count = 1
+                    for d in dims:
+                        count *= d
+                    block, nbytes = _GGML_TYPE_BLOCKS.get(ttype, (1, 0))
+                    tensors.append((name, offset, count // block * nbytes))
+                data_start = -(-f.tell() // alignment) * alignment
+        except (OSError, struct.error, ZeroDivisionError, MemoryError, OverflowError):
+            continue
+        if not tensors:
+            continue
+        name, offset, length = max(tensors, key=lambda t: t[1] + t[2])
+        short = data_start + offset + length - size
+        if short > 0:
+            return (f"Incomplete or damaged file: {path.name} is {size:,} bytes but its "
+                    f"header needs at least {size + short:,} ({short:,} short, last "
+                    f"tensor '{name}'). Download this shard again.")
+    return ""
+
+
 def get_model_size(model_path: str) -> float:
-    return Path(model_path).stat().st_size / (1024 * 1024)
+    """Total size in MB; multi-part GGUFs sum every shard on disk."""
+    shards = list_gguf_shard_paths(model_path)
+    total = 0.0
+    for p in shards:
+        try:
+            if p.is_file():
+                total += p.stat().st_size / (1024 * 1024)
+        except OSError:
+            pass
+    if total <= 0:
+        try:
+            return Path(model_path).stat().st_size / (1024 * 1024)
+        except OSError:
+            return 0.0
+    return total
 
 
 def clean_content(role, content):
@@ -187,8 +333,14 @@ def get_available_models():
     try:
         files = [f for f in model_dir.rglob("*.gguf") if f.is_file()]
         models = []
+        hidden_shards = 0
         for f in files:
             if "mmproj" in f.name.lower():
+                continue
+            # Multi-part GGUF: only expose the first shard in the picker.
+            # llama.cpp loads -00002-of-N … automatically from the same folder.
+            if is_gguf_continuation_shard(f.name):
+                hidden_shards += 1
                 continue
             try:
                 rel = f.relative_to(model_dir).as_posix()
@@ -200,7 +352,9 @@ def get_available_models():
         models = sorted(models, key=_natural_sort_key)
 
         if models:
-            print(f"[MODELS] Found {len(models)} models:")
+            print(f"[MODELS] Found {len(models)} models"
+                  + (f" (+{hidden_shards} continuation shards hidden)" if hidden_shards else "")
+                  + ":")
             for m in models[:5]:
                 print(f"[MODELS]   - {m}")
             if len(models) > 5:
@@ -687,6 +841,17 @@ def load_models(model_folder, model, vram_size, llm_state, models_loaded_state):
             return (f"Error: Model file '{short_path(model_path)}' not found.",
                     False, llm_state, models_loaded_state)
 
+    # Multi-part GGUF: require every -NNNNN-of-NNNNN.gguf next to the first shard.
+    _shards_ok, _shards_msg = validate_gguf_shards(model_path)
+    if not _shards_ok:
+        print(f"[SHARDS] {_shards_msg}")
+        return (_shards_msg, False, llm_state, models_loaded_state)
+    # If the user somehow still has a non-first shard path selected, load via 00001.
+    _parsed = parse_gguf_split_name(model_path.name)
+    if _parsed and _parsed[0] != 1:
+        model_path = list_gguf_shard_paths(model_path)[0]
+        print(f"[SHARDS] Redirecting load to first shard: {model_path.name}")
+
     try:
         with open(model_path, 'rb') as f:
             if f.read(4) != b'GGUF':
@@ -694,6 +859,19 @@ def load_models(model_folder, model, vram_size, llm_state, models_loaded_state):
                         False, llm_state, models_loaded_state)
     except Exception as e:
         return f"Cannot read model file: {e}", False, llm_state, models_loaded_state
+
+    # A llama-cpp-python with no build stamp may be ABI-mismatched, which
+    # segfaults the whole program inside Llama(). Refuse instead.
+    if not (Path(sys.prefix) / "llama_build.json").is_file():
+        _msg = ("llama-cpp-python needs rebuilding: exit, run the installer, choose "
+                "'Check/Recompile Binaries' and your usual backend.")
+        print(f"[LLAMA] {_msg}")
+        return _msg, False, llm_state, models_loaded_state
+
+    _bounds_msg = check_gguf_bounds(model_path)
+    if _bounds_msg:
+        print(f"[SHARDS] {_bounds_msg}")
+        return _bounds_msg, False, llm_state, models_loaded_state
 
     try:
         _ssm_marker = _check_gguf_ssm_hybrid(str(model_path))
@@ -869,12 +1047,21 @@ def load_models(model_folder, model, vram_size, llm_state, models_loaded_state):
     n_embd      = metadata.get(f"{arch}.embedding_length") or metadata.get("llama.embedding_length", 4096)
     effective_ctx = min(CONTEXT_SIZE, n_ctx_train)
 
+    # Report the actual llama-cpp-python build so a stale PyPI wheel is obvious
+    # in the terminal (Qwen4 / qwen4exp need a git build with vendor pinned).
+    try:
+        import llama_cpp as _lcpp_mod
+        _lcpp_ver = getattr(_lcpp_mod, "__version__", "unknown")
+        print(f"[LLAMA] llama-cpp-python { _lcpp_ver }")
+    except Exception:
+        _lcpp_ver = "unknown"
+
     kwargs = {
         "model_path": str(model_path),
         "n_ctx":   effective_ctx,
         "n_batch": BATCH_SIZE,
-        "mmap":    MMAP,
-        "mlock":   MLOCK,
+        "use_mmap":  MMAP,
+        "use_mlock": MLOCK,
         "verbose": True,
     }
 
@@ -883,9 +1070,15 @@ def load_models(model_folder, model, vram_size, llm_state, models_loaded_state):
     elif chat_handler is None:
         try:
             import jinja2 as _jinja2
+            from llama_cpp.llama_chat_format import Jinja2ChatFormatter as _Fmt
             _tmpl_str = metadata.get("tokenizer.chat_template", "")
             if _tmpl_str:
-                _jinja2.Environment().from_string(_tmpl_str)
+                # Same extensions llama-cpp-python renders with, so HF tags such
+                # as {% generation %} are not mistaken for syntax errors.
+                _ext = ["jinja2.ext.loopcontrols"]
+                if hasattr(_Fmt, "IgnoreGenerationTags"):
+                    _ext.append(_Fmt.IgnoreGenerationTags)
+                _jinja2.Environment(extensions=_ext).from_string(_tmpl_str)
         except Exception as _e:
             _arch = metadata.get("general.architecture", "")
             _fallback_fmt = {
@@ -967,10 +1160,35 @@ def load_models(model_folder, model, vram_size, llm_state, models_loaded_state):
         cfg.GPU_LAYERS = 0
         cfg.LOADED_MODEL_NAME = None
         tb = traceback.format_exc()
+        err_s = str(e).lower()
+        hint = ""
+        if ("not within the file bounds" in err_s
+                or "corrupted or incomplete" in err_s
+                or "failed to load model from file" in err_s):
+            _sh = list_gguf_shard_paths(model_path)
+            if len(_sh) > 1:
+                _miss = [p.name for p in _sh if not p.is_file()]
+                if _miss:
+                    hint = (
+                        f"\nHint: multi-part GGUF is incomplete — missing: {', '.join(_miss)}. "
+                        f"Keep every -NNNNN-of-NNNNN.gguf in the same folder and load 00001 only."
+                    )
+                else:
+                    hint = (
+                        "\nHint: all shards are present and pass the size check. "
+                        "See the llama.cpp lines above for the reason; compare each "
+                        "shard's sha256sum with the download page."
+                    )
+            else:
+                hint = (
+                    "\nHint: see the llama.cpp lines above; compare the file's "
+                    "sha256sum with the download page."
+                )
         err_msg = (f"Error loading model: {e}\n"
                    f"GPU Layers: {gpu_layers}/{num_layers} | "
                    f"Batch: {kwargs.get('n_batch')} | "
-                   f"Context: {effective_ctx} (trained max: {n_ctx_train})\n{tb}")
+                   f"Context: {effective_ctx} (trained max: {n_ctx_train})"
+                   f"{hint}\n{tb}")
         print(err_msg)
         set_status("Model load failed", console=True, priority=True)
         return err_msg, False, None, False
