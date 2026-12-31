@@ -34,7 +34,13 @@ LLAMACPP_PYTHON_VERSION_FALLBACK = "v0.3.38"
 #   LLAMACPP_PYTHON_COMPILE_DISPLAY — display-only string for the backend menu.
 #     Never used in pip commands; the compile path resolves the real version
 #     from the GitHub API at install time.
-LLAMACPP_PYTHON_COMPILE_DISPLAY = "v0.3.38"
+LLAMACPP_PYTHON_COMPILE_DISPLAY = "v0.3.38 @ c4efd1b"
+# Exact llama-cpp-python commit used by every "Compile * Wheel" path. It is built
+# with its OWN vendor/llama.cpp submodule (56354d960, includes qwen4exp).
+# NEVER swap that submodule for another llama.cpp: the Python ctypes structs must
+# match the C headers byte for byte, or Llama() segfaults. To upgrade, change
+# this commit; verify_llama_abi() then checks the result.
+LLAMACPP_PYTHON_GIT_COMMIT = "c4efd1b38fdf97a6c6c132ae5fa8c80f6bfbd400"
 # Set during install_python_deps() once the wheel is confirmed installed.
 # Written to constants.ini by update_ini_wheel_version() so the main program
 # can display it in the About/Debug tab.
@@ -42,7 +48,9 @@ _INSTALLED_LLAMA_WHEEL_VERSION = None
 # Result of the Qt WebEngine render test; written to constants.ini.
 _QT_WEBENGINE_OK = False
 STT_MODEL_NAME = "small.en"
-LLAMACPP_TARGET_VERSION = "b9542"
+# llama.cpp build tag for the standalone llama-cli binaries ONLY. The Python
+# wheel does not use this tag (see LLAMACPP_PYTHON_GIT_COMMIT above).
+LLAMACPP_TARGET_VERSION = "b13871"
 # torch 2.16 removed torch.jit.script, which curated-transformers (loaded by
 # spaCy and Kokoro) still calls. Keep below 2.16 until that is updated.
 TORCH_REQ = "torch>=2.5.0,<2.16.0"
@@ -228,6 +236,8 @@ TEMP_DIR = NIX_BUILD_TEMP
 
 # Backend definitions
 BACKEND_OPTIONS = {
+    # Prebuilt CLI + prebuilt PyPI wheel. Fine for Qwen3 / older dense models.
+    # Qwen4 / qwen4exp need a Compile * Wheel path (LLAMACPP_PYTHON_GIT_COMMIT).
     "Download CPU Binary / Default CPU Wheel": {
         "url": f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMACPP_TARGET_VERSION}/llama-{LLAMACPP_TARGET_VERSION}-bin-ubuntu-x64.tar.gz",
         "dest": "data/llama-cpu-bin",
@@ -235,12 +245,17 @@ BACKEND_OPTIONS = {
         "needs_python_bindings": True, "compile_binary": False,
         "compile_wheel": False, "vulkan_required": False, "build_flags": {}
     },
-    "Download Vulkan Binary / Default CPU Wheel": {
+    # Prebuilt Vulkan CLI, but the *Python* bindings still need a compiled
+    # Vulkan wheel with a recent vendor/llama.cpp — otherwise the chat process
+    # keeps the old PyPI CPU/Vulkan wheel and Qwen4 load fails with
+    # "token_embd.weight … not within the file bounds".
+    "Download Vulkan Binary / Compile Vulkan Wheel": {
         "url": f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMACPP_TARGET_VERSION}/llama-{LLAMACPP_TARGET_VERSION}-bin-ubuntu-vulkan-x64.tar.gz",
         "dest": "data/llama-vulkan-bin",
         "cli_path": "data/llama-vulkan-bin/llama-cli",
         "needs_python_bindings": True, "compile_binary": False,
-        "compile_wheel": False, "vulkan_required": False, "build_flags": {}
+        "compile_wheel": True, "vulkan_required": True,
+        "build_flags": {"GGML_VULKAN": "1"}
     },
     "Compile CPU Binaries / Compile CPU Wheel": {
         "url": None, "dest": "data/llama-cpu-bin",
@@ -1527,50 +1542,134 @@ def get_latest_llamacpp_python_version() -> str:
         return LLAMACPP_PYTHON_VERSION_FALLBACK
 
 
+def _llama_stamp_path() -> Path:
+    return VENV_DIR / "llama_build.json"
+
+
+def read_llama_stamp() -> dict:
+    """How the installed llama-cpp-python was built; {} if unknown."""
+    try:
+        return json.loads(_llama_stamp_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_llama_stamp(source: str, vulkan: bool) -> None:
+    commit = LLAMACPP_PYTHON_GIT_COMMIT if source == "git" else None
+    _llama_stamp_path().write_text(json.dumps(
+        {"source": source, "bindings_commit": commit, "vulkan": vulkan}),
+        encoding="utf-8")
+
+
+def verify_llama_abi(src_root: Path) -> bool:
+    """Compare C struct sizes from the built headers with the ctypes bindings.
+
+    A mismatch imports and loads model weights normally, then segfaults while
+    creating the context, so it has to be caught here."""
+    names = ("llama_model_params", "llama_context_params")
+    vendor = src_root / "vendor" / "llama.cpp"
+    probe_c = TEMP_DIR / "abi_probe.cpp"
+    probe_bin = TEMP_DIR / "abi_probe"
+    probe_c.write_text(
+        '#include <cstdio>\n#include "llama.h"\nint main() {\n'
+        + "".join(f'  printf("%zu\\n", sizeof({n}));\n' for n in names)
+        + "}\n", encoding="utf-8")
+    compile_cmd = ["g++", str(probe_c), f"-I{vendor / 'include'}",
+                   f"-I{vendor / 'ggml' / 'include'}", "-o", str(probe_bin)]
+    if not run_build(toolchain_command(compile_cmd, False)):
+        print_status("Could not compile the ABI probe", False)
+        return False
+    py_code = ("import ctypes, llama_cpp; "
+               + "; ".join(f"print(ctypes.sizeof(llama_cpp.{n}))" for n in names))
+    try:
+        c_out = subprocess.run([str(probe_bin)], capture_output=True, text=True,
+                               check=True).stdout.split()
+        py_out = subprocess.run([str(VENV_DIR / "bin" / "python"), "-c", py_code],
+                                capture_output=True, text=True, check=True).stdout.split()
+    except (OSError, subprocess.CalledProcessError) as e:
+        print_status(f"ABI check could not run: {e}", False)
+        return False
+    if len(c_out) != len(names) or c_out != py_out[-len(names):]:
+        print_status(f"ABI MISMATCH {names}: C={c_out} Python={py_out}", False)
+        return False
+    print_status(f"ABI check passed (struct sizes {', '.join(c_out)})")
+    return True
+
+
 def build_llama_cpp_python_with_flags(build_flags: dict) -> bool:
-    """Build llama-cpp-python from source with the given CMAKE flags.
-    Version is resolved from the GitHub API (real PyPI version), never
-    from the display-only LLAMACPP_PYTHON_COMPILE_DISPLAY constant."""
+    """Build llama-cpp-python at LLAMACPP_PYTHON_GIT_COMMIT from git, using the
+    llama.cpp submodule that commit was written against."""
     global LLAMACPP_PYTHON_VERSION
     print_status("Compiling llama-cpp-python from source (this may take a while)...")
 
     if not (shutil.which("nix-shell") or shutil.which("cmake")):
         print_status("Neither nix-shell nor CMake found on PATH", False)
         return False
+    if not shutil.which("git"):
+        print_status("git is required to build llama-cpp-python from source", False)
+        return False
 
     pip_exe = str(VENV_DIR / "bin" / "pip")
-    
-    # Resolve version — always a real PyPI-compatible version string
-    if LLAMACPP_PYTHON_VERSION is None:
-        LLAMACPP_PYTHON_VERSION = get_latest_llamacpp_python_version()
-    
-    # Strip leading 'v' for pip; the tag is like 'v0.3.26' → '0.3.26'
-    raw_version = LLAMACPP_PYTHON_VERSION.lstrip("v")
-    pkg_spec = f"llama-cpp-python=={raw_version}"
-    
-    print_status(f"Building llama-cpp-python version {raw_version} from source...")
-    
+    src_root = TEMP_DIR / "llama-cpp-python-src"
+    _force_rmtree(src_root)
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    # The stamp is rewritten only after a verified build.
+    _llama_stamp_path().unlink(missing_ok=True)
+
+    print_status(f"Fetching llama-cpp-python {LLAMACPP_PYTHON_GIT_COMMIT[:7]} (with submodules)...")
+    git = ["git", "-C", str(src_root)]
+    for step in (
+        ["git", "init", "-q", str(src_root)],
+        git + ["fetch", "--depth", "1", LLAMACPP_PYTHON_GIT_REPO, LLAMACPP_PYTHON_GIT_COMMIT],
+        git + ["checkout", "-q", "FETCH_HEAD"],
+        git + ["submodule", "update", "--init", "--recursive", "--depth", "1"],
+    ):
+        if not run_build(toolchain_command(step, False)):
+            print_status("Failed to fetch llama-cpp-python sources", False)
+            return False
+
+    if not (src_root / "vendor" / "llama.cpp" / "include" / "llama.h").is_file():
+        print_status("vendor/llama.cpp missing after checkout", False)
+        return False
+
     env = os.environ.copy()
     cmake_args = []
     for key, value in build_flags.items():
         cmake_args.append(f"-D{key}={value}")
-    
     if cmake_args:
         env["CMAKE_ARGS"] = " ".join(cmake_args)
         print_status(f"CMAKE_ARGS: {env['CMAKE_ARGS']}")
-    
     env["FORCE_CMAKE"] = "1"
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(get_optimal_build_threads())
 
     vulkan = bool(build_flags.get("GGML_VULKAN"))
-    cmd = [pip_exe, "install", pkg_spec, "--no-cache-dir", "--force-reinstall",
-           "--no-deps", "--verbose"]
+    print_status(
+        "Building llama-cpp-python with its bundled llama.cpp"
+        + (" + Vulkan" if vulkan else " (CPU)")
+        + "..."
+    )
+    cmd = [
+        pip_exe, "install", str(src_root),
+        "--no-cache-dir", "--force-reinstall", "--no-deps", "--verbose",
+    ]
     if not run_build(toolchain_command(cmd, vulkan), env):
         print_status("llama-cpp-python compilation failed", False)
         return False
-    # --no-deps above keeps numpy etc. untouched; add any that are missing
-    subprocess.run([pip_exe, "install", pkg_spec], capture_output=True)
-    print_status("llama-cpp-python compiled and installed successfully")
+
+    # Install runtime deps the --no-deps pass skipped (numpy, typing-extensions, …)
+    subprocess.run(
+        [pip_exe, "install", "numpy", "typing-extensions", "diskcache", "jinja2"],
+        capture_output=True,
+    )
+
+    if not verify_llama_abi(src_root):
+        print_status("Build rejected: it would crash on model load", False)
+        return False
+    write_llama_stamp("git", vulkan)
+
+    LLAMACPP_PYTHON_VERSION = f"git+{LLAMACPP_PYTHON_GIT_COMMIT[:7]}"
+    print_status("llama-cpp-python compiled successfully")
+    _force_rmtree(src_root)
     return True
 
 
@@ -1725,13 +1824,15 @@ def show_backend_menu() -> str:
     cmake_available = _DETECTED_BUILD_TOOLS.get("CMake", False) or bool(shutil.which("nix-shell"))
 
     print(f"   1) Download CPU Binary / Default CPU Wheel (Wheel {prebuilt_ver})")
+    print(f"       — OK for Qwen3 / dense models; NOT enough for Qwen4 multi-part GGUFs")
     print()
-    print(f"   2) Download Vulkan Binary / Default CPU Wheel (Wheel {prebuilt_ver})")
+    print(f"   2) Download Vulkan Binary / Compile Vulkan Wheel (CLI {LLAMACPP_TARGET_VERSION} + wheel {compile_ver})")
+    print(f"       — REQUIRED for Qwen4 / qwen4exp (compiles the Python wheel from git)")
     print()
     if cmake_available:
-        print(f"   3) Compile CPU Binaries / Compile CPU Wheel (Wheel {compile_ver})")
+        print(f"   3) Compile CPU Binaries / Compile CPU Wheel (CLI {LLAMACPP_TARGET_VERSION} + wheel {compile_ver})")
         print()
-        print(f"   4) Compile Vulkan Binaries / Compile Vulkan Wheel (Wheel {compile_ver})")
+        print(f"   4) Compile Vulkan Binaries / Compile Vulkan Wheel (CLI {LLAMACPP_TARGET_VERSION} + wheel {compile_ver})")
     else:
         print(f"   (Compile options 3 & 4 require CMake — not detected)")
         print()
@@ -2442,7 +2543,8 @@ def _ensure_llama_wheel_for_backend(backend: str, force: bool = False) -> bool:
 
     if not compile_wheel:
         wheel_version = LLAMACPP_PYTHON_PREBUILT_VERSION.lstrip("v")
-        if existing and existing["version"] == wheel_version and not existing["vulkan"] and not force:
+        if (existing and existing["version"] == wheel_version and not existing["vulkan"]
+                and read_llama_stamp().get("vulkan") is False and not force):
             _INSTALLED_LLAMA_WHEEL_VERSION = f"v{wheel_version}"
             print_status(f"llama-cpp-python {wheel_version} (CPU) already installed — skipping")
             return True
@@ -2455,6 +2557,7 @@ def _ensure_llama_wheel_for_backend(backend: str, force: bool = False) -> bool:
                     and get_installed_llama_info()):
                 print_status(f"llama-cpp-python {wheel_version} installed and loads correctly")
                 _INSTALLED_LLAMA_WHEEL_VERSION = f"v{wheel_version}"
+                write_llama_stamp("pypi", False)
                 return True
             print(f"  Source unavailable: {src['label']}")
         print_status("Prebuilt wheel unusable — compiling from source instead", False)
@@ -2463,7 +2566,14 @@ def _ensure_llama_wheel_for_backend(backend: str, force: bool = False) -> bool:
         if not build_llama_cpp_python_with_flags({}):
             return False
     else:
-        if existing and existing["vulkan"] == needs_vulkan and not force:
+        # Compile path: skip only if the stamp proves this exact commit and
+        # backend were built and passed the ABI check. (__version__ reads
+        # "0.3.38" for PyPI and git builds alike, so it cannot tell them apart.)
+        stamp = read_llama_stamp()
+        if (existing and not force and existing["vulkan"] == needs_vulkan
+                and stamp.get("source") == "git"
+                and stamp.get("vulkan") == needs_vulkan
+                and stamp.get("bindings_commit") == LLAMACPP_PYTHON_GIT_COMMIT):
             kind = "Vulkan" if needs_vulkan else "CPU"
             print_status(f"llama-cpp-python {existing['version']} ({kind}) already matches — skipping")
             _INSTALLED_LLAMA_WHEEL_VERSION = f"v{existing['version']}"
