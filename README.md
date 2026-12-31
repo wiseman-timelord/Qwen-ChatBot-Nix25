@@ -1,5 +1,5 @@
 # Qwen-ChatBot-Nix25
-Status: Alpha (Converting now)
+Status: Beta (Recently converted from the v0.43 windows version)
 
 ### Description...
 A high-quality local chat interface for Qwen GGUF models on Nix25, using Python ~3.12. An optimal number of features for a ChatBot, as well as, dynamic buttons/panels on the interface and websearch and RAG and TTS and archiving of sessions, and all on local models, so no imposed, limitations or guidelines (model dependent). This tool provides a comparable interface to premium non-agentic AI services, where the configuration is intended to be intelligent, without over-complication. The program uses offline libraries (apart from websearch) instead of, online services or repeat download or registration. This program is a continuation of my go-to local light-AI (for lighter ai tasks), I have focused the program towards Llama.cpp on Nix25 with GGUF and Vulkan. 
