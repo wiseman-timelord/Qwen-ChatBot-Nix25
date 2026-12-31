@@ -79,7 +79,7 @@ from scripts.tools import (
     synthesize_text_to_file, play_tts_audio,
     clear_tts_stop, is_tts_stop_requested,
     start_stt_listening, stop_stt_listening, is_stt_listening, get_stt_partial,
-    get_stt_partials, initialize_stt,
+    get_stt_partials, initialize_stt, calibrate_stt_mic_gain,
 )
 
 
@@ -309,6 +309,25 @@ def ensure_model_loaded():
         return False, "No valid model selected"
 
     loaded_name = getattr(cfg, "LOADED_MODEL_NAME", None)
+
+    # Emergency-Stop hard path (or other) asked for a clean reload once generation
+    # is no longer active. Unload here — never from the cancel timer thread.
+    if getattr(cfg, "FORCE_MODEL_RELOAD", False) and not cfg.GENERATION_ACTIVE:
+        cfg.FORCE_MODEL_RELOAD = False
+        if cfg.MODELS_LOADED and cfg.llm is not None:
+            try:
+                print("[ENSURE-LOAD] FORCE_MODEL_RELOAD — unloading before next load")
+                _s, new_llm, new_loaded = unload_models(cfg.llm, cfg.MODELS_LOADED)
+                cfg.llm = new_llm
+                cfg.MODELS_LOADED = new_loaded
+                cfg.LOADED_MODEL_NAME = None
+                cfg.LOADED_CONTEXT_SIZE = None
+                cfg.LOADED_BATCH_SIZE = None
+                print(f"[ENSURE-LOAD] Force-reload unload: {_s}")
+            except Exception as e:
+                print(f"[ENSURE-LOAD] FORCE_MODEL_RELOAD unload failed: {e}")
+        loaded_name = getattr(cfg, "LOADED_MODEL_NAME", None)
+
     if (cfg.MODELS_LOADED and cfg.llm is not None
             and loaded_name and loaded_name == model_name):
         return True, "Model ready"
@@ -1626,17 +1645,41 @@ def update_sound_sample_rate(sample_rate):
     return f"Sample rate set to: {sample_rate}"
 
 
+def _format_mic_amplification_display(gain=None) -> str:
+    """Human-readable Mic Volume Amplification for the Configuration page."""
+    try:
+        g = float(gain if gain is not None else getattr(cfg, "STT_MIC_GAIN", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        g = 1.0
+    g = max(1.0, min(20.0, g))
+    pct = (g - 1.0) * 100.0
+    return f"{g:.2f}x ({pct:+.0f}% amplification)"
+
+
 # =============================================================================
 # MAIN CONVERSATION HANDLER
 # =============================================================================
 
 _cancel_event = threading.Event()
 _cancel_watchdog = None  # threading.Timer for hard-stop if soft cancel stalls
-_HARD_STOP_SECONDS = 8.0  # if generation still active after this, force-unload model
+# Prompt re-eval / long decode can take well over 8s with no tokens yielded;
+# soft cancel only checks between chunks. Give the stream time to exit cleanly.
+_HARD_STOP_SECONDS = 45.0
 
 # Tracks time of last completed AI response — used by the Mem-Lock idle-unload timer.
 _last_response_time: float = 0.0
 _IDLE_UNLOAD_SECONDS = 20 * 60  # 20 minutes of inactivity → auto-unload (Mem-Lock mode only)
+
+
+def _cancel_emergency_watchdog():
+    """Cancel any pending hard-stop timer (call when generation ends)."""
+    global _cancel_watchdog
+    if _cancel_watchdog is not None:
+        try:
+            _cancel_watchdog.cancel()
+        except Exception:
+            pass
+        _cancel_watchdog = None
 
 
 def request_emergency_stop():
@@ -1646,8 +1689,11 @@ def request_emergency_stop():
     and the phase yields in conversation_display abort promptly.
 
     Hard path (watchdog): if GENERATION_ACTIVE is still True after
-    _HARD_STOP_SECONDS, force-unload the model. Next Submit Input will
-    re-load it (One-Shot or Mem-Lock both support this).
+    _HARD_STOP_SECONDS, mark the model for reload on the next submit.
+    We deliberately do NOT force-unload from the timer thread: freeing the
+    llama context while another thread is inside llama_decode causes a
+    segfault (especially on Vulkan). The stream's finally block and the
+    next ensure-load path perform a safe unload once generation has stopped.
     """
     global _cancel_watchdog
     print("[EMERGENCY-STOP] Soft cancel requested")
@@ -1664,25 +1710,17 @@ def request_emergency_stop():
     def _hard_stop():
         if not cfg.GENERATION_ACTIVE:
             return
-        print("[EMERGENCY-STOP] Soft cancel did not complete in time — force-unloading model")
-        try:
-            cfg.GENERATION_ACTIVE = False  # allow unload_models to proceed
-            if cfg.MODELS_LOADED and cfg.llm is not None:
-                from scripts.inference import unload_models
-                _s, new_llm, new_loaded = unload_models(cfg.llm, cfg.MODELS_LOADED)
-                cfg.llm = new_llm
-                cfg.MODELS_LOADED = new_loaded
-                print(f"[EMERGENCY-STOP] Force unload: {_s}")
-            else:
-                print("[EMERGENCY-STOP] No model loaded to force-unload")
-        except Exception as e:
-            print(f"[EMERGENCY-STOP] Force unload error: {e}")
+        # Soft cancel stalled (e.g. long prompt re-eval with no tokens yet).
+        # Never call unload_models here — that races with llama_decode and
+        # can segfault the process. Mark for safe reload instead.
+        print(
+            "[EMERGENCY-STOP] Soft cancel did not complete in time — "
+            "marking model for safe reload (no force-unload while inference may hold context)"
+        )
+        cfg.GENERATION_ACTIVE = False
+        cfg.FORCE_MODEL_RELOAD = True
 
-    if _cancel_watchdog is not None:
-        try:
-            _cancel_watchdog.cancel()
-        except Exception:
-            pass
+    _cancel_emergency_watchdog()
     _cancel_watchdog = threading.Timer(_HARD_STOP_SECONDS, _hard_stop)
     _cancel_watchdog.daemon = True
     _cancel_watchdog.start()
@@ -2248,6 +2286,7 @@ def conversation_display(
                 session_messages[-1]['content'] = accumulated_response
     finally:
         cfg.GENERATION_ACTIVE = False
+        _cancel_emergency_watchdog()
 
     # Emergency Stop: restore prompt and exit without formatting/saving
     if was_cancelled or _cancel_event.is_set():
@@ -3119,14 +3158,26 @@ def launch_display():
 
                 with gr.Group():
                     gr.Markdown("### Speech-to-Text (STT)")
+                    # System default recording device (level managed in OS sound settings).
                     with gr.Row():
-                        # Always use the system default recording device so the
-                        # user configures the mic via the OS sound settings.
                         stt_input_device = gr.Textbox(
                             label="Microphone / Input Device",
                             value="Default Recording Device",
                             interactive=False,
                             max_lines=1,
+                            scale=2,
+                        )
+                        assess_mic_btn = gr.Button(
+                            "Assess Mic Volume (5s)",
+                            variant="secondary",
+                            scale=1,
+                        )
+                        stt_mic_amplification = gr.Textbox(
+                            label="Mic Volume Amplification",
+                            value=_format_mic_amplification_display(),
+                            interactive=False,
+                            max_lines=1,
+                            scale=2,
                         )
 
 
@@ -3422,9 +3473,10 @@ def launch_display():
         )
 
         # ── Emergency Stop ───────────────────────────────────────────────────
-        # Soft-cancel via _cancel_event; watchdog force-unloads if the stream
-        # does not abort within _HARD_STOP_SECONDS. conversation_display itself
-        # restores the prompt and UI once it observes the event.
+        # Soft-cancel via _cancel_event; if the stream has not exited after
+        # _HARD_STOP_SECONDS the watchdog marks FORCE_MODEL_RELOAD (no force
+        # unload from the timer — that races llama_decode and can segfault).
+        # conversation_display restores the prompt/UI once it observes cancel.
         action_buttons["emergency_stop"].click(
             fn=request_emergency_stop,
             inputs=[],
@@ -3989,6 +4041,7 @@ def launch_display():
                 gr.update(value=cfg.LOADING_MODE),
                 gr.update(value=cfg.TTS_VOICE_NAME or "Default"),
                 gr.update(value=cfg.MAX_TTS_LENGTH),
+                gr.update(value=_format_mic_amplification_display()),
                 result, result, result, result,
             ) + _model_visibility() + (get_user_input_state(),) + (
                 gr.update(value=cfg.CONTEXT_SIZE), gr.update(value=cfg.BATCH_SIZE),
@@ -4029,7 +4082,19 @@ def launch_display():
                 layer_allocation_radio, cpu_select, cpu_threads, gpu_select, vram_size,
                 sound_sample_rate, model_dropdown, ctx_size, batch_size,
                 loading_mode_radio, tts_voice, tts_max_len,
+                stt_mic_amplification,
             ] + _status_outputs + _model_vis_outputs + _user_input_output + _interaction_ctx_outputs
+        )
+
+        def _assess_mic_volume():
+            """Blocking 5s mic level sample → set STT_MIC_GAIN, status, and amplification display."""
+            status = calibrate_stt_mic_gain(5.0)
+            return status, _format_mic_amplification_display()
+
+        assess_mic_btn.click(
+            fn=_assess_mic_volume,
+            inputs=[],
+            outputs=[config_status, stt_mic_amplification],
         )
 
         # ── Preferences page: save / restore ─────────────────────────────────

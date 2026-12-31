@@ -1492,6 +1492,13 @@ _STT_MIN_SPEECH_MS = 350         # ignore clicks / noise shorter than this
 _STT_MAX_UTTERANCE_S = 18.0      # hard cap so one long monologue still flushes
 _STT_CHUNK_S = 0.1               # InputStream block size in seconds
 
+# Target peak level used by mic calibration (float32 samples, post-gain).
+# Quiet laptop mics often peak at 0.02–0.05; we aim ~0.25 so RMS stays above
+# _STT_RMS_SPEECH without clipping hard into 1.0.
+_STT_CALIBRATE_TARGET_PEAK = 0.25
+_STT_CALIBRATE_MIN_GAIN = 1.0
+_STT_CALIBRATE_MAX_GAIN = 20.0
+
 
 def _stt_cache_dir():
     return Path(__file__).resolve().parent.parent / "data" / "stt_models"
@@ -1649,7 +1656,17 @@ def _stt_listen_loop():
                 # Consume everything currently in the ring
                 batch = ring[:]
                 ring.clear()
+                # Apply calibrated mic gain so quiet system-default mics reach
+                # the RMS speech threshold and Whisper sees usable levels.
+                try:
+                    _gain = float(getattr(cfg, "STT_MIC_GAIN", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    _gain = 1.0
+                if _gain < 1.0:
+                    _gain = 1.0
                 for chunk in batch:
+                    if _gain != 1.0:
+                        chunk = np.clip(chunk.astype(np.float32) * _gain, -1.0, 1.0)
                     rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
                     if rms >= _STT_RMS_SPEECH:
                         if not speech_active:
@@ -1676,6 +1693,80 @@ def _stt_listen_loop():
             print(f"[STT] Stream error: {e}")
     finally:
         _stt_listening = False
+
+
+def calibrate_stt_mic_gain(duration_s: float = 5.0) -> str:
+    """Record from the default input device for *duration_s* seconds, measure
+    peak level while the user speaks, and set cfg.STT_MIC_GAIN so typical
+    speech reaches ~_STT_CALIBRATE_TARGET_PEAK without hard clipping.
+
+    Returns a short status string for the Configuration page status bar.
+    Does not start STT listening; call while the mic is idle.
+    """
+    if _stt_listening:
+        return "Stop STT listening first, then assess mic volume."
+    try:
+        import sounddevice as sd
+        import numpy as np
+    except Exception as e:
+        return f"Mic assess failed: sounddevice/numpy unavailable ({e})"
+
+    duration_s = max(1.0, min(15.0, float(duration_s)))
+    frames = int(_STT_SAMPLE_RATE * duration_s)
+    try:
+        print(f"[STT] Assessing mic volume for {duration_s:.0f}s — speak normally…")
+        recording = sd.rec(
+            frames,
+            samplerate=_STT_SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            device=None,  # system default recording device
+            blocking=True,
+        )
+        sd.wait()
+    except Exception as e:
+        print(f"[STT] Mic assess record error: {e}")
+        return f"Mic assess failed: {e}"
+
+    audio = np.asarray(recording, dtype=np.float64).flatten()
+    if audio.size == 0:
+        return "Mic assess: no samples captured."
+
+    peak = float(np.max(np.abs(audio)))
+    # Prefer peak of the louder half of frames so brief silence does not dominate
+    abs_audio = np.abs(audio)
+    threshold = float(np.percentile(abs_audio, 70)) if abs_audio.size else 0.0
+    speechish = abs_audio[abs_audio >= max(threshold, 1e-6)]
+    speech_peak = float(np.max(speechish)) if speechish.size else peak
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+
+    if speech_peak < 1e-5:
+        cfg.STT_MIC_GAIN = _STT_CALIBRATE_MAX_GAIN
+        msg = (
+            f"Mic very quiet (peak={peak:.4f}, RMS={rms:.4f}) — "
+            f"gain set to {_STT_CALIBRATE_MAX_GAIN:.0f}x. Speak louder or check OS mic level."
+        )
+    else:
+        raw_gain = _STT_CALIBRATE_TARGET_PEAK / speech_peak
+        gain = max(_STT_CALIBRATE_MIN_GAIN, min(_STT_CALIBRATE_MAX_GAIN, raw_gain))
+        # Prefer not to reduce volume if the mic is already loud enough
+        if speech_peak >= _STT_CALIBRATE_TARGET_PEAK * 0.85:
+            gain = 1.0
+        cfg.STT_MIC_GAIN = float(gain)
+        ampl_pct = (gain - 1.0) * 100.0
+        msg = (
+            f"Mic level: peak={speech_peak:.4f}, RMS={rms:.4f} → "
+            f"gain={gain:.2f}x ({ampl_pct:+.0f}% amplification)"
+        )
+
+    try:
+        from scripts.configure import save_config
+        save_config()
+    except Exception as e:
+        print(f"[STT] Could not persist STT_MIC_GAIN: {e}")
+
+    print(f"[STT] {msg}")
+    return msg
 
 
 def start_stt_listening():

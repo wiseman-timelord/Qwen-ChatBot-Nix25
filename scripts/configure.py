@@ -103,6 +103,10 @@ session_label = ""
 current_session_id = None
 MODELS_LOADED = False
 GENERATION_ACTIVE = False  # True while a response stream is running; blocks unload
+# Set by Emergency Stop hard path when soft cancel stalls. Next submit/ensure-load
+# unloads and reloads once GENERATION_ACTIVE is clear (avoids Vulkan segfault from
+# force-unload while llama_decode may still hold the context).
+FORCE_MODEL_RELOAD = False
 AVAILABLE_MODELS = None
 SESSION_ACTIVE = False
 MODEL_NAME = "Select_a_model..."
@@ -180,6 +184,10 @@ STT_ACCENT_PREF = "american"
 # Always the system default recording device — configured via OS sound settings
 STT_INPUT_DEVICE = "Default"
 STT_INPUT_DEVICE_INDEX = None
+# Linear gain applied to mic samples before RMS/utterance detection and Whisper.
+# Calibrated via the "Assess Mic Volume" button on the Configuration page.
+# 1.0 = no change; values >1 amplify quiet mics. Clamped on calibrate (1.0–20.0).
+STT_MIC_GAIN = 1.0
 
 # =============================================================================
 # Per-Message TTS Button State (4-phase cycle: play -> generating -> playing -> idle)
@@ -732,6 +740,8 @@ CONFIGURATION_DEFAULTS = {
     "max_tts_length": 4500,
     "sound_output_device": "Default Sound Device",
     "sound_sample_rate": 44100,
+    # Mic Volume Amplification (linear gain applied to STT input; 1.0 = unity)
+    "mic_volume_amplification": 1.0,
 }
 
 PREFERENCES_DEFAULTS = {
@@ -793,6 +803,7 @@ def _apply_configuration(values: dict):
     global USE_PYTHON_BINDINGS, SELECTED_CPU, CPU_THREADS, SELECTED_GPU
     global VRAM_SIZE, LAYER_ALLOCATION_MODE, TTS_ENABLED, TTS_VOICE
     global TTS_VOICE_NAME, MAX_TTS_LENGTH, SOUND_OUTPUT_DEVICE, SOUND_SAMPLE_RATE
+    global STT_MIC_GAIN
 
     def get(key):
         return values.get(key, CONFIGURATION_DEFAULTS[key])
@@ -826,6 +837,13 @@ def _apply_configuration(values: dict):
     MAX_TTS_LENGTH    = get("max_tts_length")
     SOUND_SAMPLE_RATE = get("sound_sample_rate")
     SOUND_OUTPUT_DEVICE = "Default Sound Device"
+    # Prefer the public key; fall back to older stt_mic_gain if present in JSON.
+    _mic_raw = values.get("mic_volume_amplification", values.get("stt_mic_gain", 1.0))
+    try:
+        STT_MIC_GAIN = float(_mic_raw)
+    except (TypeError, ValueError):
+        STT_MIC_GAIN = 1.0
+    STT_MIC_GAIN = max(1.0, min(20.0, STT_MIC_GAIN))
 
 
 def _apply_preferences(values: dict):
@@ -876,6 +894,7 @@ def _configuration_values() -> dict:
         "max_tts_length": MAX_TTS_LENGTH,
         "sound_output_device": SOUND_OUTPUT_DEVICE,
         "sound_sample_rate": SOUND_SAMPLE_RATE,
+        "mic_volume_amplification": float(STT_MIC_GAIN) if STT_MIC_GAIN is not None else 1.0,
     }
 
 
